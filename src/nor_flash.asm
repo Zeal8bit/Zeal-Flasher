@@ -4,6 +4,13 @@
  
     .area _TEXT
 
+    ; MMU reads select the virtual page via A15:A14, unlike writes.
+    .globl _get_page2
+_get_page2:
+    ld a, #0x80
+    in a, (#0xf2)
+    ret
+
     ; Erase the whole chip.
     ; Parameters:
     ;   None
@@ -22,7 +29,7 @@ _nor_flash_erase_chip:
     ; Since 0x5555 will be put in page 0, we will offset it by 0x4000 (16KB)
     ld hl, #0x5555 - #0x4000
     ld de, #0x2AAA
-    ; Process to erase a sector:
+    ; Process to erase the chip:
     ;   - Write 0xAA @ 0x5555 (Physical page 1)
     ld a, #1
     out (#0xf0), a
@@ -132,10 +139,7 @@ _nor_flash_erase_sector:
     ;   A - Byte to write to flash
     ;   L - 16KB bank to flash the byte in
     ;   [Stack] - 16-bit offset to write to
-    ; Returns:
-    ;   None
-    ; Alters:
-    ;   A
+    ; Returns A = 1 on completion, 0 on timeout. Clobbers BC, DE, HL.
     .globl _nor_flash_write_byte
 _nor_flash_write_byte:
     ld b, l ; Bank to flash
@@ -169,18 +173,57 @@ _nor_flash_write_byte:
     out (#0xf0), a
     ld a, c ; Byte to write, offset is already in DE
     ld (de), a
-    ; - Wait for the data to be written. It shouldn't take more than 20us, but
-    ; let's be save and wait until completion.
+    ; DQ7 is inverted while programming. Require the whole byte to match.
+    ; 256 attempts at 27 T-states each allow > 600 us at 10 MHz.
     ex de, hl
+    ld b, #0
 _wait_write:
     cp (hl)
-    jp nz, _wait_write
-    ; Byte flashed! Restore page 0
+    jr z, _write_done
+    djnz _wait_write
     pop af
     out (#0xf0), a
+    xor a
+    ret
+_write_done:
+    pop af
+    out (#0xf0), a
+    ld a, #1
     ret
 
+    ; Check the entire mapped flash bank, including physical offset zero.
+    ; Return 1 for blank, 0 on mismatch.
+    .globl _nor_flash_blank
+_nor_flash_blank:
+    ld hl, #0
+    ld bc, #0x4000
+    ld a, #0xff
+_blank_next:
+    cpi
+    jr nz, _mismatch
+    jp pe, _blank_next
+    ld a, #1
+    ret
 
+    ; Compare HL bytes (1..16384) of mapped flash with staging RAM.
+    ; Return 1 for equal, 0 on mismatch.
+    .globl _nor_flash_verify
+_nor_flash_verify:
+    ld b, h
+    ld c, l
+    ld hl, #0
+    ld de, #0x8000
+_verify_next:
+    ld a, (de)
+    inc de
+    cpi
+    jr nz, _mismatch
+    jp pe, _verify_next
+    ld a, #1
+    ret
+_mismatch:
+    xor a
+    ret
 
     ; Get the NOR Flash ID
     ; Parameters:

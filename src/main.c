@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
-#include <stdlib.h>
+
 #include "zos_errors.h"
 #include "zos_vfs.h"
 #include "zos_sys.h"
@@ -26,10 +26,12 @@ static char print_buffer[512];
 } while(0)
 
 extern void sleep_ms(uint16_t ms);
-extern void nor_flash_erase_sector(uint8_t sector);
+extern uint8_t get_page2(void);
+extern uint8_t nor_flash_blank(void);
+extern uint8_t nor_flash_verify(uint16_t size);
 extern void nor_flash_erase_chip(void);
 extern uint8_t nor_flash_get_id(void);
-extern void nor_flash_write_byte(uint8_t byte, uint8_t bank, uint16_t offset);
+extern uint8_t nor_flash_write_byte(uint8_t byte, uint8_t bank, uint16_t offset);
 
 extern void crc32_reset(void);
 extern void crc32_update(void* data, uint16_t size);
@@ -59,19 +61,22 @@ static void print_string(const char* str)
 }
 
 
-static int nor_flash_detect_chip(void)
+static uint8_t flash_capacity_pages(void)
 {
-    const uint8_t id = nor_flash_get_id();
+    uint8_t id;
+    __critical {
+        id = nor_flash_get_id();
+    }
     switch (id) {
         case ID_SST39SF010A:
             print_string("Detected SST39SF010A\n");
-            return 1;
+            return 8;
         case ID_SST39SF020A:
             print_string("Detected SST39SF020A\n");
-            return 1;
+            return 16;
         case ID_SST39SF040A:
             print_string("Detected SST39SF040A\n");
-            return 1;
+            return 32;
         default:
             print_format("NOR flash id 0x%02X\n", id);
             return 0;
@@ -79,61 +84,128 @@ static int nor_flash_detect_chip(void)
 }
 
 
-/**
- * @brief Flash the file stored in page_start, of size pages_count * 16KB
- *
- * @param page_start Index of the 16KB page where the file is stored
- * @param pages_count Number of 16KB pages occupied by the file (> 0)
- * @param nor_flash_page_start Index of the 16KB page in NOR flash where to flash the file
- * @param last_page_size Size of the last page to flash (<= 16KB)
- */
-static void flash_file(uint8_t page_start, uint8_t pages_count,
-                       uint8_t nor_flash_page_start, uint16_t last_page_size)
-{
-    static uint8_t* page_data;
-    static uint8_t page;
+#define PAGE_SIZE 0x4000U
+#define STAGING ((uint8_t*) 0x8000)
+#define MAX_PAGES 32
 
-    /* Make sure we will not be interrupted! */
-    __asm__("di");
-    /* Erase the chip before flashing any byte */
-    print_string("Erasing flash\n");
-    nor_flash_erase_chip();
-    sleep_ms(260);
-    print_string("Flash erased\n");
-    /* Flash all full pages */
-    for (page = 0; page < pages_count; page++) {
-        print_format("Flashing 16KB page %d/%d...\n", page + 1, pages_count);
-        /* Map the page to 0x8000 */
-        mmu_page2 = page_start + page;
-        page_data = (uint8_t*) 0x8000;
-        for (uint16_t offset = 0; offset < 0x4000; offset++) {
-            const uint8_t data = *page_data++;
-            nor_flash_write_byte(data, nor_flash_page_start + page, offset);
+static uint8_t pages[MAX_PAGES];
+static uint8_t page_count;
+static uint16_t last_size;
+
+/* Preserve decimal, octal and hex input. Reject overflow before narrowing. */
+static uint8_t parse_address(const char* token, uint32_t* address)
+{
+    uint8_t base = 10;
+    uint32_t value = 0;
+    if (*token == '0') {
+        base = 8;
+        if (token[1] == 'x' || token[1] == 'X') {
+            base = 16;
+            token += 2;
         }
     }
-    /* Flash the last partial page, if any */
-    if (last_page_size > 0) {
-        const uint8_t nor_last_page = nor_flash_page_start + pages_count;
-        print_format("Flashing last page (%d bytes)...\n", last_page_size);
-        /* Map the page to 0x8000 */
-        mmu_page2 = page_start + pages_count;
-        page_data = (uint8_t*) 0x8000;
-        for (uint16_t offset = 0; offset < last_page_size; offset++) {
-            const uint8_t data = *page_data++;
-            nor_flash_write_byte(data, nor_last_page, offset);
+    if (!*token) return 0;
+    while (*token) {
+        char c = *token++;
+        uint8_t digit;
+        if (c >= '0' && c <= '9') digit = c - '0';
+        else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+        else return 0;
+        if (digit >= base) return 0;
+        value = value * base + digit;
+        if (value >= (uint32_t)MAX_PAGES * PAGE_SIZE) return 0;
+    }
+    *address = value;
+    return 1;
+}
+
+static uint8_t stage_file(zos_dev_t f, uint32_t available)
+{
+    zos_stat_t info;
+    if (dstat(f, &info) != ERR_SUCCESS) {
+        printf("Cannot determine file size\n");
+        return 0;
+    }
+    uint32_t remaining = info.s_size;
+    if (!remaining || remaining > available) {
+        printf("Empty file or image exceeds flash capacity\n");
+        return 0;
+    }
+    printf("Image size: %lu bytes\n", remaining);
+    crc32_reset();
+    while (remaining) {
+        if (palloc(&pages[page_count]) != ERR_SUCCESS) {
+            printf("Cannot allocate staging RAM\n");
+            return 0;
         }
+        mmu_page2 = pages[page_count++];
+        last_size = remaining > PAGE_SIZE ? PAGE_SIZE : (uint16_t)remaining;
+        uint16_t filled = 0;
+        while (filled < last_size) {
+            uint16_t count = last_size - filled;
+            if (read(f, STAGING + filled, &count) != ERR_SUCCESS ||
+                !count || count > last_size - filled) {
+                printf("Read failed or premature EOF\n");
+                return 0;
+            }
+            filled += count;
+        }
+        crc32_update(STAGING, last_size);
+        remaining -= last_size;
+    }
+    uint8_t extra;
+    uint16_t count = 1;
+    if (read(f, &extra, &count) != ERR_SUCCESS || count) {
+        printf("Expected end of file\n");
+        return 0;
+    }
+    return 1;
+}
+
+/* Once erase starts, neither OS services nor interrupts are safe. */
+static void flash_failed(const char* message)
+{
+    print_string(message);
+    for (;;) {
+        __asm__("halt");
     }
 }
 
+static void flash_file(uint8_t start, uint8_t capacity)
+{
+    __asm__("di");
+    print_string("Erasing flash\n");
+    nor_flash_erase_chip();
+    /* Keep the guard interval. Some devices/emulators read as FF while
+       still busy. Then require every bank to read back erased. */
+    sleep_ms(260);
+    for (uint8_t bank = 0; bank < capacity; bank++) {
+        mmu_page0 = bank;
+        if (!nor_flash_blank()) flash_failed("Erase check failed\n");
+    }
+    mmu_page0 = 0;
+    for (uint8_t page = 0; page < page_count; page++) {
+        print_format("Flashing page %d/%d...\n", page + 1, page_count);
+        mmu_page2 = pages[page];
+        uint16_t size = page + 1 == page_count ? last_size : PAGE_SIZE;
+        for (uint16_t offset = 0; offset < size; offset++) {
+            if (!nor_flash_write_byte(STAGING[offset], start + page, offset))
+                flash_failed("Program timeout\n");
+        }
+    }
+    print_string("Verifying flash\n");
+    for (uint8_t page = 0; page < page_count; page++) {
+        mmu_page0 = start + page;
+        mmu_page2 = pages[page];
+        if (!nor_flash_verify(page + 1 == page_count ? last_size : PAGE_SIZE))
+            flash_failed("Flash verification failed\n");
+    }
+}
 
 int main(int argc, char** argv)
 {
-    static uint32_t nor_flash_addr_start = 0;
-    static uint32_t nor_flash_page_start = 0;
-    static uint8_t page_start;
-    static uint8_t page_count;
-    static uint16_t page_size;
-    static uint32_t checksum;
+    uint32_t address = 0;
 
     const zos_config_t* config = kernel_config();
     if (config->c_target != TARGET_ZEAL8BIT) {
@@ -152,20 +224,22 @@ int main(int argc, char** argv)
     }
 
     char *addr_tok = strtok(NULL, " \t");
-    if (addr_tok) {
-        nor_flash_addr_start = strtoul(addr_tok, NULL, 0);
-        nor_flash_page_start = nor_flash_addr_start / 0x4000;
+    if (addr_tok && (!parse_address(addr_tok, &address) || strtok(NULL, " \t"))) {
+        printf("Invalid flash address or extra argument\n");
+        return 1;
     }
-    if (nor_flash_addr_start % 0x4000) {
+    if (address % PAGE_SIZE) {
         printf("Error: flash address must be aligned to 16KB boundary\n");
         return 1;
     }
-    if (!nor_flash_detect_chip()) {
-        printf("No compatible NOR flash detected, aborting.\n");
+    uint8_t capacity = flash_capacity_pages();
+    uint32_t limit = (uint32_t)capacity * PAGE_SIZE;
+    if (!capacity || address >= limit) {
+        printf("Unsupported chip or address out of range\n");
         return 1;
     }
 
-    printf("File to flash: %s\nNOR flash address: %lx\n", filename, nor_flash_addr_start);
+    printf("File to flash: %s\nNOR flash address: %lx\n", filename, address);
 
     zos_dev_t f = open(filename, O_RDONLY);
     if (f < 0) {
@@ -173,42 +247,16 @@ int main(int argc, char** argv)
         return -f;
     }
 
-    /* Read the file while putting it in a new page everytime */
-    zos_err_t err = palloc(&page_start);
-    if (err != ERR_SUCCESS) {
-        printf("Failed to allocate RAM page: Zeal 8-bit OS version must be v0.6.0 or more recent!\n");
-        close(f);
-        return err;
+    uint8_t saved = get_page2();
+    uint8_t staged = stage_file(f, limit - address);
+    mmu_page2 = saved;
+    if (close(f) != ERR_SUCCESS || !staged) {
+        while (page_count) pfree(pages[--page_count]);
+        printf("Aborted before erase\n");
+        return 1;
     }
-
-    crc32_reset();
-
-    uint8_t current_page = page_start;
-    page_count = 0;
-    while (1) {
-        /* Assumption: page_start and above are free! */
-        mmu_page2 = current_page;
-        page_size = 0x4000;
-        err = read(f, (void*) 0x8000, &page_size);
-        if (err != ERR_SUCCESS) {
-            printf("Error %d reading from file\n", err);
-            close(f);
-            return err;
-        }
-        crc32_update((void*) 0x8000, page_size);
-        if (page_size != 0x4000) {
-            /* End of file reached */
-            close(f);
-            break;
-        }
-        page_count++;
-        current_page++;
-    }
-
     printf("File read successfully, CRC32: %llx\n", crc32_checksum());
-    /* page_size contains the "remaining bytes", less than 16KB for sure */
-    flash_file(page_start, page_count, nor_flash_page_start, page_size);
-    /* We must NOT use printf anymore since the chip has been erased and written back */
+    flash_file(address / PAGE_SIZE, capacity);
     print_string("Success!\nRebooting...\n");
     sleep_ms(2000);
 
